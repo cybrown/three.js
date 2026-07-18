@@ -5297,8 +5297,8 @@ class Vector3 {
 	}
 
 	/**
-	 * Transforms the direction of this vector by a matrix (the upper left 3 x 3
-	 * subset of the given 4x4 matrix and then normalizes the result.
+	 * Transforms this vector by the upper left 3x3 sub-matrix of the given 4x4 matrix,
+	 * and normalizes the result.
 	 *
 	 * @param {Matrix4} m - The matrix.
 	 * @return {Vector3} A reference to this vector.
@@ -9422,8 +9422,8 @@ class RenderTarget extends EventDispatcher {
 
 	set depthTexture( current ) {
 
-		if ( this._depthTexture !== null ) this._depthTexture.renderTarget = null;
-		if ( current !== null ) current.renderTarget = this;
+		if ( this._depthTexture !== null && this._depthTexture.renderTarget === this ) this._depthTexture.renderTarget = null;
+		if ( current !== null && current.renderTarget === null ) current.renderTarget = this;
 
 		this._depthTexture = current;
 
@@ -9541,7 +9541,22 @@ class RenderTarget extends EventDispatcher {
 		this.storeMultisampledDepthBuffer = source.storeMultisampledDepthBuffer;
 		this.storeMultisampledStencilBuffer = source.storeMultisampledStencilBuffer;
 
-		if ( source.depthTexture !== null ) this.depthTexture = source.depthTexture.clone();
+		if ( source.depthTexture !== null ) {
+
+			if ( source.depthTexture.renderTarget === source ) {
+
+				const depthTexture = source.depthTexture.clone();
+				depthTexture.renderTarget = null;
+
+				this.depthTexture = depthTexture;
+
+			} else {
+
+				this.depthTexture = source.depthTexture;
+
+			}
+
+		}
 
 		this.samples = source.samples;
 		this.multiview = source.multiview;
@@ -17476,6 +17491,7 @@ class BufferAttribute extends EventDispatcher {
 
 		if ( this.name !== '' ) data.name = this.name;
 		if ( this.usage !== StaticDrawUsage ) data.usage = this.usage;
+		if ( this.gpuType !== FloatType ) data.gpuType = this.gpuType;
 
 		return data;
 
@@ -20003,12 +20019,16 @@ class InterleavedBuffer {
 
 		//
 
-		return {
+		const json = {
 			uuid: this.uuid,
 			buffer: this.array.buffer._uuid,
 			type: this.array.constructor.name,
 			stride: this.stride
 		};
+
+		if ( this.usage !== StaticDrawUsage ) json.usage = this.usage;
+
+		return json;
 
 	}
 
@@ -22763,6 +22783,8 @@ class Ray {
 	 * @return {?Vector3} The intersection point.
 	 */
 	intersectSphere( sphere, target ) {
+
+		if ( sphere.radius < 0 ) return null; // handle empty spheres, see #31187
 
 		_vector$7.subVectors( sphere.center, this.origin );
 		const tca = _vector$7.dot( this.direction );
@@ -26093,12 +26115,6 @@ class FrustumArray {
 
 }
 
-function ascIdSort( a, b ) {
-
-	return a - b;
-
-}
-
 function sortOpaque( a, b ) {
 
 	return a.z - b.z;
@@ -26224,6 +26240,31 @@ function copyArrayContents( src, target ) {
 
 }
 
+// finds the index in the sorted range [0, count) of "array" where "value" should
+// be inserted to keep the range sorted in ascending order
+function findInsertionIndex( array, count, value ) {
+
+	let low = 0;
+	let high = count;
+	while ( low < high ) {
+
+		const mid = ( low + high ) >>> 1;
+		if ( array[ mid ] < value ) {
+
+			low = mid + 1;
+
+		} else {
+
+			high = mid;
+
+		}
+
+	}
+
+	return low;
+
+}
+
 /**
  * A special version of a mesh with multi draw batch rendering support. Use
  * this class if you have to render a large number of objects with the same
@@ -26332,8 +26373,10 @@ class BatchedMesh extends Mesh {
 		this._geometryInfo = [];
 
 		// instance, geometry ids that have been set as inactive, and are available to be overwritten
-		this._availableInstanceIds = [];
-		this._availableGeometryIds = [];
+		this._availableInstanceIds = new Int32Array( maxInstanceCount );
+		this._availableInstanceCount = 0;
+		this._availableGeometryIds = new Int32Array( 8 );
+		this._availableGeometryCount = 0;
 
 		// used to track where the next point is that geometry should be inserted
 		this._nextIndexStart = 0;
@@ -26384,7 +26427,7 @@ class BatchedMesh extends Mesh {
 	 */
 	get instanceCount() {
 
-		return this._instanceInfo.length - this._availableInstanceIds.length;
+		return this._instanceInfo.length - this._availableInstanceCount;
 
 	}
 
@@ -26643,7 +26686,7 @@ class BatchedMesh extends Mesh {
 		const atCapacity = this._instanceInfo.length >= this.maxInstanceCount;
 
 		// ensure we're not over geometry
-		if ( atCapacity && this._availableInstanceIds.length === 0 ) {
+		if ( atCapacity && this._availableInstanceCount === 0 ) {
 
 			throw new Error( 'THREE.BatchedMesh: Maximum item count reached.' );
 
@@ -26658,11 +26701,13 @@ class BatchedMesh extends Mesh {
 		let drawId = null;
 
 		// Prioritize using previously freed instance ids
-		if ( this._availableInstanceIds.length > 0 ) {
+		if ( this._availableInstanceCount > 0 ) {
 
-			this._availableInstanceIds.sort( ascIdSort );
+			const availableInstanceIds = this._availableInstanceIds;
+			drawId = availableInstanceIds[ 0 ];
+			availableInstanceIds.copyWithin( 0, 1, this._availableInstanceCount );
+			this._availableInstanceCount --;
 
-			drawId = this._availableInstanceIds.shift();
 			this._instanceInfo[ drawId ] = instanceInfo;
 
 		} else {
@@ -26755,13 +26800,14 @@ class BatchedMesh extends Mesh {
 
 		// update id
 		let geometryId;
-		if ( this._availableGeometryIds.length > 0 ) {
+		if ( this._availableGeometryCount > 0 ) {
 
-			this._availableGeometryIds.sort( ascIdSort );
+			const availableGeometryIds = this._availableGeometryIds;
+			geometryId = availableGeometryIds[ 0 ];
+			availableGeometryIds.copyWithin( 0, 1, this._availableGeometryCount );
+			this._availableGeometryCount --;
 
-			geometryId = this._availableGeometryIds.shift();
 			geometryInfoList[ geometryId ] = geometryInfo;
-
 
 		} else {
 
@@ -26925,7 +26971,22 @@ class BatchedMesh extends Mesh {
 		}
 
 		geometryInfoList[ geometryId ].active = false;
-		this._availableGeometryIds.push( geometryId );
+
+		let availableGeometryIds = this._availableGeometryIds;
+		if ( this._availableGeometryCount === availableGeometryIds.length ) {
+
+			const newAvailableGeometryIds = new Int32Array( availableGeometryIds.length * 2 );
+			copyArrayContents( availableGeometryIds, newAvailableGeometryIds );
+			this._availableGeometryIds = newAvailableGeometryIds;
+			availableGeometryIds = this._availableGeometryIds;
+
+		}
+
+		const index = findInsertionIndex( availableGeometryIds, this._availableGeometryCount, geometryId );
+		availableGeometryIds.copyWithin( index + 1, index, this._availableGeometryCount );
+		availableGeometryIds[ index ] = geometryId;
+		this._availableGeometryCount ++;
+
 		this._visibilityChanged = true;
 
 		return this;
@@ -26943,7 +27004,14 @@ class BatchedMesh extends Mesh {
 		this.validateInstanceId( instanceId );
 
 		this._instanceInfo[ instanceId ].active = false;
-		this._availableInstanceIds.push( instanceId );
+
+		const availableInstanceIds = this._availableInstanceIds;
+		const availableInstanceCount = this._availableInstanceCount;
+		const index = findInsertionIndex( availableInstanceIds, availableInstanceCount, instanceId );
+		availableInstanceIds.copyWithin( index + 1, index, availableInstanceCount );
+		availableInstanceIds[ index ] = instanceId;
+		this._availableInstanceCount ++;
+
 		this._visibilityChanged = true;
 
 		return this;
@@ -27347,13 +27415,16 @@ class BatchedMesh extends Mesh {
 		// shrink the available instances as much as possible
 		const availableInstanceIds = this._availableInstanceIds;
 		const instanceInfo = this._instanceInfo;
-		availableInstanceIds.sort( ascIdSort );
-		while ( availableInstanceIds[ availableInstanceIds.length - 1 ] === instanceInfo.length - 1 ) {
+		let availableInstanceCount = this._availableInstanceCount;
+
+		while ( availableInstanceCount > 0 && availableInstanceIds[ availableInstanceCount - 1 ] === instanceInfo.length - 1 ) {
 
 			instanceInfo.pop();
-			availableInstanceIds.pop();
+			availableInstanceCount --;
 
 		}
+
+		this._availableInstanceCount = availableInstanceCount;
 
 		// throw an error if it can't be shrunk to the desired size
 		if ( maxInstanceCount < instanceInfo.length ) {
@@ -27361,6 +27432,11 @@ class BatchedMesh extends Mesh {
 			throw new Error( `THREE.BatchedMesh: Instance ids outside the range ${ maxInstanceCount } are being used. Cannot shrink instance count.` );
 
 		}
+
+		// resize the available instance ids buffer
+		const newAvailableInstanceIds = new Int32Array( maxInstanceCount );
+		copyArrayContents( availableInstanceIds, newAvailableInstanceIds );
+		this._availableInstanceIds = newAvailableInstanceIds;
 
 		// copy the multi draw counts
 		const multiDrawCounts = new Int32Array( maxInstanceCount );
@@ -27541,7 +27617,9 @@ class BatchedMesh extends Mesh {
 		this._instanceInfo = source._instanceInfo.map( info => ( { ...info } ) );
 
 		this._availableInstanceIds = source._availableInstanceIds.slice();
+		this._availableInstanceCount = source._availableInstanceCount;
 		this._availableGeometryIds = source._availableGeometryIds.slice();
+		this._availableGeometryCount = source._availableGeometryCount;
 
 		this._nextIndexStart = source._nextIndexStart;
 		this._nextVertexStart = source._nextVertexStart;
@@ -36959,7 +37037,7 @@ class TorusGeometry extends BufferGeometry {
 	 */
 	static fromJSON( data ) {
 
-		return new TorusGeometry( data.radius, data.tube, data.radialSegments, data.tubularSegments, data.arc );
+		return new TorusGeometry( data.radius, data.tube, data.radialSegments, data.tubularSegments, data.arc, data.thetaStart, data.thetaLength );
 
 	}
 
@@ -48556,6 +48634,8 @@ class BufferGeometryLoader extends Loader {
 			const ib = new InterleavedBuffer( array, interleavedBuffer.stride );
 			ib.uuid = interleavedBuffer.uuid;
 
+			if ( interleavedBuffer.usage !== undefined ) ib.setUsage( interleavedBuffer.usage );
+
 			interleavedBufferMap[ uuid ] = ib;
 
 			return ib;
@@ -48610,6 +48690,7 @@ class BufferGeometryLoader extends Loader {
 
 			if ( attribute.name !== undefined ) bufferAttribute.name = attribute.name;
 			if ( attribute.usage !== undefined ) bufferAttribute.setUsage( attribute.usage );
+			if ( attribute.gpuType !== undefined ) bufferAttribute.gpuType = attribute.gpuType;
 
 			geometry.setAttribute( key, bufferAttribute );
 
@@ -48643,6 +48724,8 @@ class BufferGeometryLoader extends Loader {
 					}
 
 					if ( attribute.name !== undefined ) bufferAttribute.name = attribute.name;
+					if ( attribute.usage !== undefined ) bufferAttribute.setUsage( attribute.usage );
+					if ( attribute.gpuType !== undefined ) bufferAttribute.gpuType = attribute.gpuType;
 					array.push( bufferAttribute );
 
 				}
@@ -53694,12 +53777,24 @@ class AnimationObjectGroup {
 						lastIndex = -- nObjects,
 						lastObject = objects[ lastIndex ];
 
-					// last cached object takes this object's place
-					indicesByUUID[ lastCachedObject.uuid ] = index;
+					if ( index !== firstActiveIndex ) {
+
+						// last cached object takes this object's place
+
+						indicesByUUID[ lastCachedObject.uuid ] = index;
+
+					}
+
 					objects[ index ] = lastCachedObject;
 
-					// last object goes to the activated slot and pop
-					indicesByUUID[ lastObject.uuid ] = firstActiveIndex;
+					if ( firstActiveIndex !== lastIndex ) {
+
+						// last object goes to the activated slot and pop
+
+						indicesByUUID[ lastObject.uuid ] = firstActiveIndex;
+
+					}
+
 					objects[ firstActiveIndex ] = lastObject;
 					objects.pop();
 
@@ -53724,7 +53819,7 @@ class AnimationObjectGroup {
 					const lastIndex = -- nObjects,
 						lastObject = objects[ lastIndex ];
 
-					if ( lastIndex > 0 ) {
+					if ( index !== lastIndex ) {
 
 						indicesByUUID[ lastObject.uuid ] = index;
 
@@ -53808,7 +53903,7 @@ class AnimationObjectGroup {
 				bindings = this._bindings,
 				lastBindingsIndex = bindings.length - 1,
 				lastBindings = bindings[ lastBindingsIndex ],
-				lastBindingsPath = path[ lastBindingsIndex ];
+				lastBindingsPath = paths[ lastBindingsIndex ];
 
 			indicesByPath[ lastBindingsPath ] = index;
 

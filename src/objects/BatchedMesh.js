@@ -12,12 +12,6 @@ import { Vector3 } from '../math/Vector3.js';
 import { Color } from '../math/Color.js';
 import { FrustumArray } from '../math/FrustumArray.js';
 
-function ascIdSort( a, b ) {
-
-	return a - b;
-
-}
-
 function sortOpaque( a, b ) {
 
 	return a.z - b.z;
@@ -143,6 +137,31 @@ function copyArrayContents( src, target ) {
 
 }
 
+// finds the index in the sorted range [0, count) of "array" where "value" should
+// be inserted to keep the range sorted in ascending order
+function findInsertionIndex( array, count, value ) {
+
+	let low = 0;
+	let high = count;
+	while ( low < high ) {
+
+		const mid = ( low + high ) >>> 1;
+		if ( array[ mid ] < value ) {
+
+			low = mid + 1;
+
+		} else {
+
+			high = mid;
+
+		}
+
+	}
+
+	return low;
+
+}
+
 /**
  * A special version of a mesh with multi draw batch rendering support. Use
  * this class if you have to render a large number of objects with the same
@@ -251,8 +270,10 @@ class BatchedMesh extends Mesh {
 		this._geometryInfo = [];
 
 		// instance, geometry ids that have been set as inactive, and are available to be overwritten
-		this._availableInstanceIds = [];
-		this._availableGeometryIds = [];
+		this._availableInstanceIds = new Int32Array( maxInstanceCount );
+		this._availableInstanceCount = 0;
+		this._availableGeometryIds = new Int32Array( 8 );
+		this._availableGeometryCount = 0;
 
 		// used to track where the next point is that geometry should be inserted
 		this._nextIndexStart = 0;
@@ -303,7 +324,7 @@ class BatchedMesh extends Mesh {
 	 */
 	get instanceCount() {
 
-		return this._instanceInfo.length - this._availableInstanceIds.length;
+		return this._instanceInfo.length - this._availableInstanceCount;
 
 	}
 
@@ -562,7 +583,7 @@ class BatchedMesh extends Mesh {
 		const atCapacity = this._instanceInfo.length >= this.maxInstanceCount;
 
 		// ensure we're not over geometry
-		if ( atCapacity && this._availableInstanceIds.length === 0 ) {
+		if ( atCapacity && this._availableInstanceCount === 0 ) {
 
 			throw new Error( 'THREE.BatchedMesh: Maximum item count reached.' );
 
@@ -577,11 +598,13 @@ class BatchedMesh extends Mesh {
 		let drawId = null;
 
 		// Prioritize using previously freed instance ids
-		if ( this._availableInstanceIds.length > 0 ) {
+		if ( this._availableInstanceCount > 0 ) {
 
-			this._availableInstanceIds.sort( ascIdSort );
+			const availableInstanceIds = this._availableInstanceIds;
+			drawId = availableInstanceIds[ 0 ];
+			availableInstanceIds.copyWithin( 0, 1, this._availableInstanceCount );
+			this._availableInstanceCount --;
 
-			drawId = this._availableInstanceIds.shift();
 			this._instanceInfo[ drawId ] = instanceInfo;
 
 		} else {
@@ -674,13 +697,14 @@ class BatchedMesh extends Mesh {
 
 		// update id
 		let geometryId;
-		if ( this._availableGeometryIds.length > 0 ) {
+		if ( this._availableGeometryCount > 0 ) {
 
-			this._availableGeometryIds.sort( ascIdSort );
+			const availableGeometryIds = this._availableGeometryIds;
+			geometryId = availableGeometryIds[ 0 ];
+			availableGeometryIds.copyWithin( 0, 1, this._availableGeometryCount );
+			this._availableGeometryCount --;
 
-			geometryId = this._availableGeometryIds.shift();
 			geometryInfoList[ geometryId ] = geometryInfo;
-
 
 		} else {
 
@@ -844,7 +868,22 @@ class BatchedMesh extends Mesh {
 		}
 
 		geometryInfoList[ geometryId ].active = false;
-		this._availableGeometryIds.push( geometryId );
+
+		let availableGeometryIds = this._availableGeometryIds;
+		if ( this._availableGeometryCount === availableGeometryIds.length ) {
+
+			const newAvailableGeometryIds = new Int32Array( availableGeometryIds.length * 2 );
+			copyArrayContents( availableGeometryIds, newAvailableGeometryIds );
+			this._availableGeometryIds = newAvailableGeometryIds;
+			availableGeometryIds = this._availableGeometryIds;
+
+		}
+
+		const index = findInsertionIndex( availableGeometryIds, this._availableGeometryCount, geometryId );
+		availableGeometryIds.copyWithin( index + 1, index, this._availableGeometryCount );
+		availableGeometryIds[ index ] = geometryId;
+		this._availableGeometryCount ++;
+
 		this._visibilityChanged = true;
 
 		return this;
@@ -862,7 +901,14 @@ class BatchedMesh extends Mesh {
 		this.validateInstanceId( instanceId );
 
 		this._instanceInfo[ instanceId ].active = false;
-		this._availableInstanceIds.push( instanceId );
+
+		const availableInstanceIds = this._availableInstanceIds;
+		const availableInstanceCount = this._availableInstanceCount;
+		const index = findInsertionIndex( availableInstanceIds, availableInstanceCount, instanceId );
+		availableInstanceIds.copyWithin( index + 1, index, availableInstanceCount );
+		availableInstanceIds[ index ] = instanceId;
+		this._availableInstanceCount ++;
+
 		this._visibilityChanged = true;
 
 		return this;
@@ -1266,13 +1312,16 @@ class BatchedMesh extends Mesh {
 		// shrink the available instances as much as possible
 		const availableInstanceIds = this._availableInstanceIds;
 		const instanceInfo = this._instanceInfo;
-		availableInstanceIds.sort( ascIdSort );
-		while ( availableInstanceIds[ availableInstanceIds.length - 1 ] === instanceInfo.length - 1 ) {
+		let availableInstanceCount = this._availableInstanceCount;
+
+		while ( availableInstanceCount > 0 && availableInstanceIds[ availableInstanceCount - 1 ] === instanceInfo.length - 1 ) {
 
 			instanceInfo.pop();
-			availableInstanceIds.pop();
+			availableInstanceCount --;
 
 		}
+
+		this._availableInstanceCount = availableInstanceCount;
 
 		// throw an error if it can't be shrunk to the desired size
 		if ( maxInstanceCount < instanceInfo.length ) {
@@ -1280,6 +1329,11 @@ class BatchedMesh extends Mesh {
 			throw new Error( `THREE.BatchedMesh: Instance ids outside the range ${ maxInstanceCount } are being used. Cannot shrink instance count.` );
 
 		}
+
+		// resize the available instance ids buffer
+		const newAvailableInstanceIds = new Int32Array( maxInstanceCount );
+		copyArrayContents( availableInstanceIds, newAvailableInstanceIds );
+		this._availableInstanceIds = newAvailableInstanceIds;
 
 		// copy the multi draw counts
 		const multiDrawCounts = new Int32Array( maxInstanceCount );
@@ -1460,7 +1514,9 @@ class BatchedMesh extends Mesh {
 		this._instanceInfo = source._instanceInfo.map( info => ( { ...info } ) );
 
 		this._availableInstanceIds = source._availableInstanceIds.slice();
+		this._availableInstanceCount = source._availableInstanceCount;
 		this._availableGeometryIds = source._availableGeometryIds.slice();
+		this._availableGeometryCount = source._availableGeometryCount;
 
 		this._nextIndexStart = source._nextIndexStart;
 		this._nextVertexStart = source._nextVertexStart;
